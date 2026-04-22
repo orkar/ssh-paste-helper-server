@@ -1,0 +1,14 @@
+[Unit]
+Description=cc-clip X11 clipboard owner
+Requires=xvfb.service
+After=xvfb.service network-online.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99
+ExecStart=/usr/bin/python3 %h/.local/bin/cc-clip-x11-owner --daemon-url http://localhost:12345/clipboard
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target
