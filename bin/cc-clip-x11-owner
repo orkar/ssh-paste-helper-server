@@ -13,12 +13,25 @@ from dataclasses import dataclass
 
 from Xlib import X, Xatom, display, protocol
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+MAX_DIRECT_BYTES = 60_000
+INCR_CHUNK_BYTES = 32_768
+
 
 @dataclass
 class ClipboardPayload:
     status: int
     content_type: str
     body: bytes
+
+
+@dataclass
+class PendingTransfer:
+    requestor: object
+    property_atom: int
+    type_atom: int
+    data: bytes
+    offset: int = 0
 
 
 class X11ClipboardOwner:
@@ -36,7 +49,12 @@ class X11ClipboardOwner:
         self.STRING = self.d.intern_atom("STRING")
         self.TEXT = self.d.intern_atom("TEXT")
         self.IMAGE_PNG = self.d.intern_atom("image/png")
+        self.IMAGE_X_PNG = self.d.intern_atom("image/x-png")
+        self.IMAGE_JPEG = self.d.intern_atom("image/jpeg")
+        self.IMAGE_WEBP = self.d.intern_atom("image/webp")
+        self.INCR = self.d.intern_atom("INCR")
         self.ATOM = self.d.intern_atom("ATOM")
+        self.pending_transfers: dict[tuple[int, int], PendingTransfer] = {}
 
         self.owned_since_ms = int(time.time() * 1000) & 0xFFFFFFFF
         self._claim_selection()
@@ -63,10 +81,23 @@ class X11ClipboardOwner:
             self.TARGETS,
             self.TIMESTAMP,
             self.IMAGE_PNG,
+            self.IMAGE_X_PNG,
+            self.IMAGE_JPEG,
+            self.IMAGE_WEBP,
             self.UTF8_STRING,
             self.STRING,
             self.TEXT,
         ]
+
+    @staticmethod
+    def is_png_payload(payload: ClipboardPayload) -> bool:
+        if "image/png" in payload.content_type:
+            return True
+        return payload.body.startswith(PNG_SIGNATURE)
+
+    @staticmethod
+    def is_text_payload(payload: ClipboardPayload) -> bool:
+        return "text/plain" in payload.content_type
 
     def handle_selection_request(self, e: protocol.event.SelectionRequest) -> None:
         property_atom = e.property if e.property != X.NONE else e.target
@@ -91,19 +122,41 @@ class X11ClipboardOwner:
 
                 if payload.status == 204:
                     out_property = X.NONE
-                elif e.target == self.IMAGE_PNG and "image/png" in payload.content_type:
-                    e.requestor.change_property(property_atom, self.IMAGE_PNG, 8, payload.body)
-                    out_property = property_atom
-                elif e.target in (self.UTF8_STRING, self.STRING, self.TEXT) and "text/plain" in payload.content_type:
+                elif e.target in (
+                    self.IMAGE_PNG,
+                    self.IMAGE_X_PNG,
+                    self.IMAGE_JPEG,
+                    self.IMAGE_WEBP,
+                ) and self.is_png_payload(payload):
+                    out_property = self._send_selection_bytes(
+                        requestor=e.requestor,
+                        property_atom=property_atom,
+                        type_atom=self.IMAGE_PNG,
+                        data=payload.body,
+                    )
+                elif e.target in (self.UTF8_STRING, self.STRING, self.TEXT) and self.is_text_payload(payload):
                     if e.target == self.UTF8_STRING:
                         atom = self.UTF8_STRING
                     elif e.target == self.TEXT:
                         atom = self.TEXT
                     else:
                         atom = self.STRING
-                    e.requestor.change_property(property_atom, atom, 8, payload.body)
-                    out_property = property_atom
+                    out_property = self._send_selection_bytes(
+                        requestor=e.requestor,
+                        property_atom=property_atom,
+                        type_atom=atom,
+                        data=payload.body,
+                    )
                 else:
+                    target_name = self.d.get_atom_name(e.target)
+                    snippet = payload.body[:160].decode("utf-8", errors="replace")
+                    logging.info(
+                        "target=%s unsupported for clipboard payload content_type=%s size=%d snippet=%r",
+                        target_name,
+                        payload.content_type,
+                        len(payload.body),
+                        snippet,
+                    )
                     out_property = X.NONE
 
         except urllib.error.URLError as exc:
@@ -123,11 +176,63 @@ class X11ClipboardOwner:
         e.requestor.send_event(notify)
         self.d.flush()
 
+    def _send_selection_bytes(self, requestor: object, property_atom: int, type_atom: int, data: bytes) -> int:
+        if len(data) <= MAX_DIRECT_BYTES:
+            requestor.change_property(property_atom, type_atom, 8, data)
+            return property_atom
+
+        key = (requestor.id, property_atom)
+        self.pending_transfers[key] = PendingTransfer(
+            requestor=requestor,
+            property_atom=property_atom,
+            type_atom=type_atom,
+            data=data,
+        )
+        requestor.change_attributes(event_mask=X.PropertyChangeMask)
+        requestor.change_property(property_atom, self.INCR, 32, [len(data)])
+        logging.info("starting INCR transfer for %d bytes", len(data))
+        return property_atom
+
+    def _send_next_incr_chunk(self, transfer: PendingTransfer) -> None:
+        if transfer.offset >= len(transfer.data):
+            transfer.requestor.change_property(
+                transfer.property_atom,
+                transfer.type_atom,
+                8,
+                b"",
+            )
+            del self.pending_transfers[(transfer.requestor.id, transfer.property_atom)]
+            logging.info("completed INCR transfer")
+            return
+
+        chunk = transfer.data[transfer.offset : transfer.offset + INCR_CHUNK_BYTES]
+        transfer.requestor.change_property(
+            transfer.property_atom,
+            transfer.type_atom,
+            8,
+            chunk,
+        )
+        transfer.offset += len(chunk)
+
+    def handle_property_notify(self, e: protocol.event.PropertyNotify) -> None:
+        if e.state != X.PropertyDelete:
+            return
+
+        key = (e.window.id, e.atom)
+        transfer = self.pending_transfers.get(key)
+        if transfer is None:
+            return
+
+        self._send_next_incr_chunk(transfer)
+        self.d.flush()
+
     def run(self) -> None:
         while True:
             e = self.d.next_event()
             if e.type == X.SelectionRequest:
                 self.handle_selection_request(e)
+            elif e.type == X.PropertyNotify:
+                self.handle_property_notify(e)
             elif e.type == X.SelectionClear:
                 logging.warning("received SelectionClear, re-claiming ownership")
                 self._claim_selection()

@@ -38,3 +38,5 @@ xclip -selection clipboard -t image/png -o | file -
 
 ## Notes
 `xclip`/`xsel` shims alone are not enough for Codex CLI in this setup because Codex reads clipboard via X11 APIs directly and expects a live CLIPBOARD selection owner.
+
+Finder file-copy caveat: if macOS clipboard contains file references (`public.file-url`) instead of raw image bytes, server-side code cannot resolve those Mac-local paths. The Mac daemon must convert copied image files into `image/png` bytes for full compatibility.
